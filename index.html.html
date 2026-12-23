@@ -1,0 +1,2066 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Nitro Horn Racer — 3D Highway Racing</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;900&amp;display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: #090d16; font-family: 'Inter', system-ui, sans-serif;
+    }
+    #game-container { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; }
+    canvas { display: block; width: 100%; height: 100%; }
+
+    @keyframes hornPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.75), 0 8px 25px rgba(245, 158, 11, 0.45); transform: scale(1); }
+      50% { box-shadow: 0 0 0 14px rgba(245, 158, 11, 0), 0 8px 32px rgba(245, 158, 11, 0.65); transform: scale(1.03); }
+    }
+    .horn-btn-pulse { animation: hornPulse 2s infinite ease-in-out; }
+    .horn-btn-active { transform: scale(0.93) !important; box-shadow: 0 0 35px rgba(251, 191, 36, 0.95) !important; }
+
+    @keyframes floatUp {
+      0% { opacity: 0; transform: translate(-50%, 10px) scale(0.8); }
+      20% { opacity: 1; transform: translate(-50%, -10px) scale(1.1); }
+      100% { opacity: 0; transform: translate(-50%, -60px) scale(1); }
+    }
+    .popup-float { animation: floatUp 1.15s ease-out forwards; }
+
+    .glass-panel {
+      background: rgba(10, 15, 28, 0.72);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    .btn-gradient-primary {
+      background: linear-gradient(135deg, #f59e0b 0%, #ef4444 100%);
+      box-shadow: 0 8px 28px rgba(239, 68, 68, 0.4);
+    }
+    .btn-gradient-cyan {
+      background: linear-gradient(135deg, #06b6d4 0%, #2563eb 100%);
+      box-shadow: 0 6px 20px rgba(6, 182, 212, 0.35);
+    }
+    .damage-flash {
+      animation: dmgFlash 0.35s ease-out;
+    }
+    @keyframes dmgFlash {
+      0% { box-shadow: inset 0 0 120px 30px rgba(239, 68, 68, 0.85); }
+      100% { box-shadow: inset 0 0 0 0 rgba(239, 68, 68, 0); }
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.pointer-events-auto{pointer-events:auto}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.inset-0{inset:0px}.bottom-0{bottom:0px}.left-0{left:0px}.left-1\/2{left:50%}.right-0{right:0px}.top-0{top:0px}.top-16{top:4rem}.z-10{z-index:10}.z-20{z-index:20}.z-30{z-index:30}.z-40{z-index:40}.z-50{z-index:50}.mb-1{margin-bottom:0.25rem}.mb-2{margin-bottom:0.5rem}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.mt-1\.5{margin-top:0.375rem}.mt-2{margin-top:0.5rem}.mt-4{margin-top:1rem}.mt-5{margin-top:1.25rem}.mt-6{margin-top:1.5rem}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.h-11{height:2.75rem}.h-14{height:3.5rem}.h-16{height:4rem}.h-2{height:0.5rem}.h-7{height:1.75rem}.h-9{height:2.25rem}.h-full{height:100%}.w-12{width:3rem}.w-14{width:3.5rem}.w-16{width:4rem}.w-48{width:12rem}.w-9{width:2.25rem}.w-full{width:100%}.w-px{width:1px}.min-w-\[130px\]{min-width:130px}.max-w-lg{max-width:32rem}.max-w-md{max-width:28rem}.max-w-sm{max-width:24rem}.flex-1{flex:1 1 0%}.-translate-x-1\/2{--tw-translate-x:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.cursor-pointer{cursor:pointer}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-end{align-items:flex-end}.items-center{align-items:center}.items-baseline{align-items:baseline}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1{gap:0.25rem}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-3{gap:0.75rem}.overflow-hidden{overflow:hidden}.whitespace-nowrap{white-space:nowrap}.rounded{border-radius:0.25rem}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-l{border-left-width:1px}.border-amber-200\/80{border-color:rgb(253 230 138 / 0.8)}.border-amber-400\/40{border-color:rgb(251 191 36 / 0.4)}.border-cyan-400\/40{border-color:rgb(34 211 238 / 0.4)}.border-rose-500\/30{border-color:rgb(244 63 94 / 0.3)}.border-white\/10{border-color:rgb(255 255 255 / 0.1)}.border-white\/15{border-color:rgb(255 255 255 / 0.15)}.border-white\/20{border-color:rgb(255 255 255 / 0.2)}.bg-amber-500\/20{background-color:rgb(245 158 11 / 0.2)}.bg-amber-500\/30{background-color:rgb(245 158 11 / 0.3)}.bg-blue-500\/30{background-color:rgb(59 130 246 / 0.3)}.bg-cyan-500{--tw-bg-opacity:1;background-color:rgb(6 182 212 / var(--tw-bg-opacity, 1))}.bg-cyan-500\/30{background-color:rgb(6 182 212 / 0.3)}.bg-emerald-500\/30{background-color:rgb(16 185 129 / 0.3)}.bg-purple-500{--tw-bg-opacity:1;background-color:rgb(168 85 247 / var(--tw-bg-opacity, 1))}.bg-red-500{--tw-bg-opacity:1;background-color:rgb(239 68 68 / var(--tw-bg-opacity, 1))}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-slate-950\/50{background-color:rgb(2 6 23 / 0.5)}.bg-slate-950\/60{background-color:rgb(2 6 23 / 0.6)}.bg-slate-950\/65{background-color:rgb(2 6 23 / 0.65)}.bg-slate-950\/75{background-color:rgb(2 6 23 / 0.75)}.bg-slate-950\/80{background-color:rgb(2 6 23 / 0.8)}.bg-white\/15{background-color:rgb(255 255 255 / 0.15)}.bg-yellow-500{--tw-bg-opacity:1;background-color:rgb(234 179 8 / var(--tw-bg-opacity, 1))}.bg-gradient-to-b{background-image:linear-gradient(to bottom, var(--tw-gradient-stops))}.bg-gradient-to-br{background-image:linear-gradient(to bottom right, var(--tw-gradient-stops))}.bg-gradient-to-r{background-image:linear-gradient(to right, var(--tw-gradient-stops))}.from-amber-300{--tw-gradient-from:#fcd34d var(--tw-gradient-from-position);--tw-gradient-to:rgb(252 211 77 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-amber-400{--tw-gradient-from:#fbbf24 var(--tw-gradient-from-position);--tw-gradient-to:rgb(251 191 36 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-cyan-400{--tw-gradient-from:#22d3ee var(--tw-gradient-from-position);--tw-gradient-to:rgb(34 211 238 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-slate-950\/60{--tw-gradient-from:rgb(2 6 23 / 0.6) var(--tw-gradient-from-position);--tw-gradient-to:rgb(2 6 23 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-blue-500{--tw-gradient-to:rgb(59 130 246 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #3b82f6 var(--tw-gradient-via-position), var(--tw-gradient-to)}.via-transparent{--tw-gradient-to:rgb(0 0 0 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), transparent var(--tw-gradient-via-position), var(--tw-gradient-to)}.via-white{--tw-gradient-to:rgb(255 255 255 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #fff var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-amber-400{--tw-gradient-to:#fbbf24 var(--tw-gradient-to-position)}.to-cyan-300{--tw-gradient-to:#67e8f9 var(--tw-gradient-to-position)}.to-orange-600{--tw-gradient-to:#ea580c var(--tw-gradient-to-position)}.to-slate-950\/80{--tw-gradient-to:rgb(2 6 23 / 0.8) var(--tw-gradient-to-position)}.bg-clip-text{-webkit-background-clip:text;background-clip:text}.p-2{padding:0.5rem}.p-3{padding:0.75rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-6{padding:1.5rem}.px-1\.5{padding-left:0.375rem;padding-right:0.375rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.px-6{padding-left:1.5rem;padding-right:1.5rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-3\.5{padding-top:0.875rem;padding-bottom:0.875rem}.pb-1{padding-bottom:0.25rem}.text-center{text-align:center}.text-2xl{font-size:1.5rem;line-height:2rem}.text-3xl{font-size:1.875rem;line-height:2.25rem}.text-\[10px\]{font-size:10px}.text-\[11px\]{font-size:11px}.text-\[9px\]{font-size:9px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-black{font-weight:900}.font-bold{font-weight:700}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.tabular-nums{--tw-numeric-spacing:tabular-nums;font-variant-numeric:var(--tw-ordinal) var(--tw-slashed-zero) var(--tw-numeric-figure) var(--tw-numeric-spacing) var(--tw-numeric-fraction)}.leading-none{line-height:1}.leading-tight{line-height:1.25}.tracking-tight{letter-spacing:-0.025em}.tracking-wide{letter-spacing:0.025em}.tracking-wider{letter-spacing:0.05em}.tracking-widest{letter-spacing:0.1em}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-amber-200{--tw-text-opacity:1;color:rgb(253 230 138 / var(--tw-text-opacity, 1))}.text-amber-300{--tw-text-opacity:1;color:rgb(252 211 77 / var(--tw-text-opacity, 1))}.text-amber-300\/80{color:rgb(252 211 77 / 0.8)}.text-amber-400{--tw-text-opacity:1;color:rgb(251 191 36 / var(--tw-text-opacity, 1))}.text-blue-200{--tw-text-opacity:1;color:rgb(191 219 254 / var(--tw-text-opacity, 1))}.text-cyan-200{--tw-text-opacity:1;color:rgb(165 243 252 / var(--tw-text-opacity, 1))}.text-cyan-300{--tw-text-opacity:1;color:rgb(103 232 249 / var(--tw-text-opacity, 1))}.text-emerald-200{--tw-text-opacity:1;color:rgb(167 243 208 / var(--tw-text-opacity, 1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.text-emerald-400{--tw-text-opacity:1;color:rgb(52 211 153 / var(--tw-text-opacity, 1))}.text-rose-300{--tw-text-opacity:1;color:rgb(253 164 175 / var(--tw-text-opacity, 1))}.text-rose-400{--tw-text-opacity:1;color:rgb(251 113 133 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-300{--tw-text-opacity:1;color:rgb(203 213 225 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-950{--tw-text-opacity:1;color:rgb(2 6 23 / var(--tw-text-opacity, 1))}.text-transparent{color:transparent}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.ring-0{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(0px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)}.ring-2{--tw-ring-offset-shadow:var(--tw-ring-inset) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);--tw-ring-shadow:var(--tw-ring-inset) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color);box-shadow:var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow, 0 0 #0000)}.ring-white{--tw-ring-opacity:1;--tw-ring-color:rgb(255 255 255 / var(--tw-ring-opacity, 1))}.ring-offset-2{--tw-ring-offset-width:2px}.ring-offset-slate-900{--tw-ring-offset-color:#0f172a}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition{transition-property:color, background-color, border-color, fill, stroke, opacity, box-shadow, transform, filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, opacity, box-shadow, transform, filter, backdrop-filter, -webkit-text-decoration-color, -webkit-backdrop-filter;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-all{transition-property:all;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.duration-100{transition-duration:100ms}.hover\:scale-110:hover{--tw-scale-x:1.1;--tw-scale-y:1.1;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.hover\:bg-cyan-500\/20:hover{background-color:rgb(6 182 212 / 0.2)}.hover\:bg-white\/10:hover{background-color:rgb(255 255 255 / 0.1)}.hover\:brightness-110:hover{--tw-brightness:brightness(1.1);filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.active\:scale-95:active{--tw-scale-x:.95;--tw-scale-y:.95;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.active\:bg-cyan-500\/40:active{background-color:rgb(6 182 212 / 0.4)}.active\:bg-emerald-500\/40:active{background-color:rgb(16 185 129 / 0.4)}.active\:bg-rose-500\/40:active{background-color:rgb(244 63 94 / 0.4)}.active\:bg-white\/20:active{background-color:rgb(255 255 255 / 0.2)}@media (min-width: 640px){.sm\:block{display:block}.sm\:h-16{height:4rem}.sm\:h-20{height:5rem}.sm\:w-16{width:4rem}.sm\:w-20{width:5rem}.sm\:min-w-\[170px\]{min-width:170px}.sm\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:gap-2{gap:0.5rem}.sm\:p-3{padding:0.75rem}.sm\:p-4{padding:1rem}.sm\:p-7{padding:1.75rem}.sm\:p-8{padding:2rem}.sm\:px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.sm\:px-3{padding-left:0.75rem;padding-right:0.75rem}.sm\:text-2xl{font-size:1.5rem;line-height:2rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-4xl{font-size:2.25rem;line-height:2.5rem}.sm\:text-5xl{font-size:3rem;line-height:1}.sm\:text-base{font-size:1rem;line-height:1.5rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xl{font-size:1.25rem;line-height:1.75rem}.sm\:text-xs{font-size:0.75rem;line-height:1rem}}@media (min-width: 768px){.md\:inline{display:inline}}</style></head>
+<body class="text-white">
+
+  <!-- 3D WebGL Canvas Mount -->
+  <div id="game-container"></div>
+
+  <!-- Damage Vignette Overlay -->
+  <div id="damage-overlay" class="fixed inset-0 pointer-events-none z-10"></div>
+
+  <!-- Floating Yield/Event Popups Container -->
+  <div id="popup-layer" class="fixed inset-0 pointer-events-none z-20 overflow-hidden"></div>
+
+  <!-- TOP HUD BAR (visible during gameplay) -->
+  <div id="hud-top" class="hidden fixed top-0 left-0 right-0 z-30 p-2 sm:p-3 flex flex-wrap items-start justify-between gap-2 pointer-events-none">
+    <!-- Left Stats -->
+    <div class="flex items-center gap-2 pointer-events-auto">
+      <div class="glass-panel rounded-xl px-3 py-1.5 flex items-center gap-3">
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Score</div>
+          <div id="hud-score" class="text-base sm:text-xl font-black text-amber-400 tabular-nums leading-tight">0</div>
+        </div>
+        <div class="w-px h-7 bg-white/15"></div>
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Yielded</div>
+          <div id="hud-yielded" class="text-base sm:text-xl font-black text-emerald-400 tabular-nums leading-tight">0</div>
+        </div>
+        <div class="hidden sm:block w-px h-7 bg-white/15"></div>
+        <div class="hidden sm:block">
+          <div class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Dist</div>
+          <div id="hud-distance" class="text-base sm:text-xl font-black text-cyan-300 tabular-nums leading-tight">0m</div>
+        </div>
+      </div>
+
+      <!-- Hull Shields -->
+      <div id="hud-shields" class="glass-panel rounded-xl px-2.5 py-2 flex items-center gap-1.5" title="Hull Shields">
+        <span class="shield-icon text-emerald-400 text-sm sm:text-base">🛡️</span>
+        <span class="shield-icon text-emerald-400 text-sm sm:text-base">🛡️</span>
+        <span class="shield-icon text-emerald-400 text-sm sm:text-base">🛡️</span>
+      </div>
+    </div>
+
+    <!-- Right Quick Actions -->
+    <div class="flex items-center gap-1.5 sm:gap-2 pointer-events-auto">
+      <!-- Camera Switcher + Popover Trigger -->
+      <div class="relative">
+        <div class="flex items-center glass-panel rounded-xl overflow-hidden">
+          <button id="btn-cam-cycle" class="px-2.5 sm:px-3 py-2 flex items-center gap-1.5 hover:bg-white/10 active:bg-white/20 transition text-xs sm:text-sm font-bold" title="Cycle Camera (C)">
+            <span>🎥</span>
+            <span id="hud-cam-name" class="text-cyan-300 whitespace-nowrap">Chase</span>
+          </button>
+          <button id="btn-cam-menu" class="px-2 py-2 border-l border-white/15 hover:bg-white/10 transition text-xs text-slate-300" title="All Camera Angles">▾</button>
+        </div>
+        <!-- 1-Tap Camera Angle Popover -->
+        <div id="cam-popover" class="hidden absolute right-0 mt-2 w-48 glass-panel rounded-2xl p-2 shadow-2xl border border-white/20 z-50">
+          <div class="text-[10px] uppercase tracking-wider text-slate-400 font-bold px-2 pb-1">Select Camera</div>
+          <div id="cam-popover-list" class="grid grid-cols-1 gap-1"></div>
+        </div>
+      </div>
+
+      <button id="btn-mute" class="glass-panel rounded-xl p-2 sm:px-2.5 hover:bg-white/10 transition text-sm" title="Toggle Audio">🔊</button>
+      <button id="btn-pause" class="glass-panel rounded-xl p-2 sm:px-2.5 hover:bg-white/10 transition text-sm font-bold" title="Pause (P)">⏸</button>
+      <button id="btn-download-hud" class="glass-panel rounded-xl px-2.5 py-2 hover:bg-cyan-500/20 border-cyan-400/40 text-cyan-300 transition text-xs font-bold flex items-center gap-1" title="Download Standalone HTML Game">
+        <span>⬇</span><span class="hidden md:inline">Download</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Orbit Hint Banner -->
+  <div id="orbit-hint" class="hidden fixed top-16 left-1/2 -translate-x-1/2 z-20 glass-panel rounded-full px-4 py-1 text-xs font-semibold text-cyan-200 pointer-events-none">
+    Drag mouse / touch to orbit 360° around the car
+  </div>
+
+  <!-- BOTTOM HUD & TOUCH CONTROLS (visible during gameplay) -->
+  <div id="hud-bottom" class="hidden fixed bottom-0 left-0 right-0 z-30 p-3 sm:p-4 flex items-end justify-between gap-2 pointer-events-none">
+    <!-- Left Steering Controls -->
+    <div class="flex items-center gap-2 pointer-events-auto">
+      <button id="btn-left" class="glass-panel w-14 h-14 sm:w-16 sm:h-16 rounded-2xl flex items-center justify-center text-2xl font-black active:bg-cyan-500/40 active:scale-95 transition">◀</button>
+      <button id="btn-right" class="glass-panel w-14 h-14 sm:w-16 sm:h-16 rounded-2xl flex items-center justify-center text-2xl font-black active:bg-cyan-500/40 active:scale-95 transition">▶</button>
+    </div>
+
+    <!-- Center Speedometer & Nitro Gauge -->
+    <div class="glass-panel rounded-2xl px-4 py-2 flex flex-col items-center min-w-[130px] sm:min-w-[170px] pointer-events-auto mb-1">
+      <div class="flex items-baseline gap-1">
+        <span id="hud-speed" class="text-2xl sm:text-3xl font-black text-white tabular-nums leading-none">0</span>
+        <span class="text-[10px] sm:text-xs font-bold text-slate-400">KM/H</span>
+      </div>
+      <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden mt-1.5 border border-white/10">
+        <div id="hud-nitro-bar" class="h-full bg-gradient-to-r from-cyan-400 via-blue-500 to-amber-400 transition-all duration-100" style="width: 100%;"></div>
+      </div>
+      <div class="flex items-center justify-between w-full mt-0.5 text-[9px] font-bold uppercase tracking-wider">
+        <span class="text-cyan-300">Nitro</span>
+        <span id="hud-best" class="text-amber-300/80">Best: 0</span>
+      </div>
+    </div>
+
+    <!-- Right Action Controls: Horn + Nitro + Pedals -->
+    <div class="flex items-end gap-2 pointer-events-auto">
+      <div class="flex flex-col gap-1.5">
+        <button id="btn-nitro" class="glass-panel px-3 py-2 rounded-xl text-xs font-black tracking-wider text-cyan-300 border-cyan-400/40 active:bg-cyan-500/40 active:scale-95 transition">⚡ NITRO</button>
+        <div class="flex gap-1.5">
+          <button id="btn-brake" class="glass-panel w-12 h-11 rounded-xl text-xs font-bold text-rose-300 active:bg-rose-500/40 active:scale-95 transition">BRK</button>
+          <button id="btn-gas" class="glass-panel w-12 h-11 rounded-xl text-xs font-bold text-emerald-300 active:bg-emerald-500/40 active:scale-95 transition">GAS</button>
+        </div>
+      </div>
+      <button id="btn-horn" class="horn-btn-pulse w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br from-amber-400 to-orange-600 border-2 border-amber-200/80 flex flex-col items-center justify-center font-black text-slate-950 shadow-xl transition cursor-pointer">
+        <span class="text-xl sm:text-2xl leading-none">📢</span>
+        <span class="text-[10px] sm:text-xs tracking-wider uppercase leading-tight mt-0.5">HORN</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- START SCREEN OVERLAY -->
+  <div id="start-screen" class="fixed inset-0 z-40 flex items-center justify-center p-4 bg-gradient-to-b from-slate-950/60 via-transparent to-slate-950/80">
+    <div class="glass-panel rounded-3xl p-5 sm:p-8 max-w-lg w-full shadow-2xl border border-white/20 text-center">
+      <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 text-xs font-bold uppercase tracking-widest mb-2">
+        <span>3D Highway Action</span>
+      </div>
+      <h1 class="text-3xl sm:text-5xl font-black tracking-tight bg-gradient-to-r from-amber-300 via-white to-cyan-300 bg-clip-text text-transparent">
+        NITRO HORN RACER
+      </h1>
+      <p class="text-slate-300 text-xs sm:text-sm mt-2">
+        Blast your <span class="text-amber-400 font-bold">HORN</span> to make traffic signal &amp; move aside! Switch between <span class="text-cyan-300 font-bold">8 camera angles</span> including the <span class="text-emerald-300 font-bold">Under-Car</span> chassis view.
+      </p>
+
+      <!-- Car Paint Color Selector -->
+      <div class="mt-5">
+        <div class="text-[11px] uppercase tracking-wider text-slate-400 font-bold mb-2">Choose Your Paint</div>
+        <div id="color-swatches" class="flex items-center justify-center gap-3">
+          <button data-color="#ef4444" class="color-swatch w-9 h-9 rounded-full bg-red-500 ring-2 ring-white ring-offset-2 ring-offset-slate-900 transition hover:scale-110" title="Crimson Red"></button>
+          <button data-color="#06b6d4" class="color-swatch w-9 h-9 rounded-full bg-cyan-500 ring-0 ring-white ring-offset-2 ring-offset-slate-900 transition hover:scale-110" title="Electric Cyan"></button>
+          <button data-color="#eab308" class="color-swatch w-9 h-9 rounded-full bg-yellow-500 ring-0 ring-white ring-offset-2 ring-offset-slate-900 transition hover:scale-110" title="Solar Yellow"></button>
+          <button data-color="#a855f7" class="color-swatch w-9 h-9 rounded-full bg-purple-500 ring-0 ring-white ring-offset-2 ring-offset-slate-900 transition hover:scale-110" title="Midnight Purple"></button>
+        </div>
+      </div>
+
+      <!-- Controls Mini Legend -->
+      <div class="mt-5 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] text-slate-300 bg-slate-950/50 rounded-2xl p-3 border border-white/10">
+        <div><kbd class="px-1.5 py-0.5 rounded bg-white/15 font-bold">WASD / Arrows</kbd> Drive</div>
+        <div><kbd class="px-1.5 py-0.5 rounded bg-amber-500/30 text-amber-200 font-bold">H / Space</kbd> Horn</div>
+        <div><kbd class="px-1.5 py-0.5 rounded bg-cyan-500/30 text-cyan-200 font-bold">C</kbd> Cam Angle</div>
+        <div><kbd class="px-1.5 py-0.5 rounded bg-emerald-500/30 text-emerald-200 font-bold">U</kbd> Under-Car</div>
+        <div><kbd class="px-1.5 py-0.5 rounded bg-blue-500/30 text-blue-200 font-bold">Shift</kbd> Nitro</div>
+        <div><kbd class="px-1.5 py-0.5 rounded bg-white/15 font-bold">P</kbd> Pause</div>
+      </div>
+
+      <!-- Primary Action Buttons -->
+      <div class="mt-6 flex flex-col sm:flex-row gap-3">
+        <button id="btn-play" class="btn-gradient-primary flex-1 py-3.5 px-6 rounded-2xl font-black text-lg tracking-wide text-white hover:brightness-110 active:scale-95 transition">
+          ▶ PLAY NOW
+        </button>
+        <button id="btn-download-start" class="btn-gradient-cyan py-3.5 px-5 rounded-2xl font-bold text-sm text-white hover:brightness-110 active:scale-95 transition flex items-center justify-center gap-2">
+          <span>⬇</span> Download Game
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PAUSE OVERLAY -->
+  <div id="pause-screen" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-sm">
+    <div class="glass-panel rounded-3xl p-6 max-w-sm w-full text-center border border-white/20">
+      <h2 class="text-2xl font-black text-white">GAME PAUSED</h2>
+      <div class="mt-5 flex flex-col gap-3">
+        <button id="btn-resume" class="btn-gradient-primary py-3 rounded-2xl font-black text-white active:scale-95 transition">▶ RESUME</button>
+        <button id="btn-restart-pause" class="glass-panel py-3 rounded-2xl font-bold text-slate-200 hover:bg-white/10 active:scale-95 transition">↻ Restart Run</button>
+        <button id="btn-download-pause" class="btn-gradient-cyan py-2.5 rounded-2xl font-bold text-sm text-white active:scale-95 transition">⬇ Download Game</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GAME OVER OVERLAY -->
+  <div id="gameover-screen" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm">
+    <div class="glass-panel rounded-3xl p-6 sm:p-7 max-w-md w-full text-center border border-rose-500/30 shadow-2xl">
+      <div class="text-rose-400 text-xs font-bold uppercase tracking-widest">Hull Destroyed</div>
+      <h2 class="text-3xl sm:text-4xl font-black text-white mt-1">RUN COMPLETE</h2>
+
+      <div class="grid grid-cols-2 gap-3 mt-5">
+        <div class="bg-slate-950/60 rounded-2xl p-3 border border-white/10">
+          <div class="text-[10px] uppercase text-slate-400 font-bold">Score</div>
+          <div id="go-score" class="text-2xl font-black text-amber-400 tabular-nums">0</div>
+        </div>
+        <div class="bg-slate-950/60 rounded-2xl p-3 border border-white/10">
+          <div class="text-[10px] uppercase text-slate-400 font-bold">Best Score</div>
+          <div id="go-best" class="text-2xl font-black text-cyan-300 tabular-nums">0</div>
+        </div>
+        <div class="bg-slate-950/60 rounded-2xl p-3 border border-white/10">
+          <div class="text-[10px] uppercase text-slate-400 font-bold">Distance</div>
+          <div id="go-distance" class="text-xl font-black text-white tabular-nums">0m</div>
+        </div>
+        <div class="bg-slate-950/60 rounded-2xl p-3 border border-white/10">
+          <div class="text-[10px] uppercase text-slate-400 font-bold">Cars Yielded</div>
+          <div id="go-yielded" class="text-xl font-black text-emerald-400 tabular-nums">0</div>
+        </div>
+      </div>
+
+      <div class="mt-6 flex flex-col sm:flex-row gap-3">
+        <button id="btn-play-again" class="btn-gradient-primary flex-1 py-3.5 rounded-2xl font-black text-base text-white hover:brightness-110 active:scale-95 transition">↻ PLAY AGAIN</button>
+        <button id="btn-download-go" class="btn-gradient-cyan py-3.5 px-4 rounded-2xl font-bold text-sm text-white hover:brightness-110 active:scale-95 transition flex items-center justify-center gap-1.5">
+          <span>⬇</span> Download
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DOWNLOAD FALLBACK MODAL -->
+  <div id="download-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
+    <div class="glass-panel rounded-3xl p-6 max-w-md w-full border border-cyan-400/40 text-center">
+      <h3 class="text-xl font-black text-cyan-300">Save Game Manually</h3>
+      <p class="text-xs text-slate-300 mt-2">
+        Your browser blocked the automatic download. Click below to copy the full standalone HTML code, then paste it into a file named <span class="font-bold text-white">nitro-horn-racer.html</span> and open it in any browser!
+      </p>
+      <div class="mt-4 flex flex-col gap-2">
+        <button id="btn-copy-html" class="btn-gradient-cyan py-3 rounded-xl font-bold text-white text-sm">📋 Copy Full HTML Code</button>
+        <button id="btn-close-dl-modal" class="glass-panel py-2.5 rounded-xl font-bold text-slate-300 text-xs hover:bg-white/10">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. PRISTINE HTML CAPTURE (MUST RUN BEFORE ANY DOM/THREE.JS MUTATIONS)
+    // =========================================================================
+    let PRISTINE_HTML = '';
+    document.addEventListener('DOMContentLoaded', () => {
+      PRISTINE_HTML = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      initGame();
+    });
+
+    function triggerDownload() {
+      const htmlContent = PRISTINE_HTML || ('<!DOCTYPE html>\n' + document.documentElement.outerHTML);
+      try {
+        const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'nitro-horn-racer.html';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        showPopup('DOWNLOAD STARTED!', '#22d3ee');
+      } catch (err) {
+        document.getElementById('download-modal').classList.remove('hidden');
+      }
+    }
+
+    function copyPristineHTML() {
+      const htmlContent = PRISTINE_HTML || ('<!DOCTYPE html>\n' + document.documentElement.outerHTML);
+      const ta = document.createElement('textarea');
+      ta.value = htmlContent;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+        showPopup('HTML COPIED!', '#34d399');
+      } catch (e) {
+        showPopup('COPY FAILED', '#f87171');
+      }
+      document.body.removeChild(ta);
+    }
+
+    // =========================================================================
+    // 2. FLOATING POPUP HELPER
+    // =========================================================================
+    function showPopup(text, color = '#fbbf24') {
+      const layer = document.getElementById('popup-layer');
+      if (!layer) return;
+      const el = document.createElement('div');
+      el.className = 'popup-float fixed left-1/2 top-1/3 font-black text-xl sm:text-2xl tracking-wide drop-shadow-[0_2px_10px_rgba(0,0,0,0.85)]';
+      el.style.color = color;
+      el.textContent = text;
+      layer.appendChild(el);
+      setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 1200);
+    }
+
+    // =========================================================================
+    // 3. SYNTHESIZED WEB AUDIO API ENGINE
+    // =========================================================================
+    class SoundEngine {
+      constructor() {
+        this.ctx = null;
+        this.muted = false;
+        this.engineOsc1 = null;
+        this.engineOsc2 = null;
+        this.engineGain = null;
+        this.initialized = false;
+      }
+
+      init() {
+        if (this.initialized) {
+          if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+          return;
+        }
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          this.ctx = new AudioCtx();
+          // Engine hum oscillators
+          this.engineGain = this.ctx.createGain();
+          this.engineGain.gain.value = 0.0001;
+          const engineFilter = this.ctx.createBiquadFilter();
+          engineFilter.type = 'lowpass';
+          engineFilter.frequency.value = 320;
+
+          this.engineOsc1 = this.ctx.createOscillator();
+          this.engineOsc1.type = 'sawtooth';
+          this.engineOsc1.frequency.value = 55;
+
+          this.engineOsc2 = this.ctx.createOscillator();
+          this.engineOsc2.type = 'triangle';
+          this.engineOsc2.frequency.value = 110;
+
+          this.engineOsc1.connect(engineFilter);
+          this.engineOsc2.connect(engineFilter);
+          engineFilter.connect(this.engineGain);
+          this.engineGain.connect(this.ctx.destination);
+
+          this.engineOsc1.start();
+          this.engineOsc2.start();
+          this.initialized = true;
+        } catch (e) {
+          this.initialized = false;
+        }
+      }
+
+      setMuted(m) {
+        this.muted = m;
+        if (this.engineGain && this.ctx) {
+          this.engineGain.gain.setTargetAtTime(m ? 0.0001 : 0.05, this.ctx.currentTime, 0.05);
+        }
+      }
+
+      updateEngine(speedRatio, isNitro, isPlaying) {
+        if (!this.initialized || !this.ctx) return;
+        const now = this.ctx.currentTime;
+        const targetGain = (this.muted || !isPlaying) ? 0.0001 : (0.035 + speedRatio * 0.055 + (isNitro ? 0.025 : 0));
+        this.engineGain.gain.setTargetAtTime(targetGain, now, 0.08);
+        const baseFreq = 50 + speedRatio * 115 + (isNitro ? 45 : 0);
+        this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, 0.08);
+        this.engineOsc2.frequency.setTargetAtTime(baseFreq * 2.02, now, 0.08);
+      }
+
+      playHorn() {
+        this.init();
+        if (this.muted || !this.ctx) return;
+        const now = this.ctx.currentTime;
+        const gain = this.ctx.createGain();
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.value = 820;
+        filter.Q.value = 1.4;
+
+        const oscA = this.ctx.createOscillator();
+        const oscB = this.ctx.createOscillator();
+        oscA.type = 'sawtooth';
+        oscB.type = 'triangle';
+        oscA.frequency.setValueAtTime(410, now);
+        oscB.frequency.setValueAtTime(515, now);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.28, now + 0.02);
+        gain.gain.setValueAtTime(0.25, now + 0.24);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+
+        oscA.connect(filter);
+        oscB.connect(filter);
+        filter.connect(gain);
+        gain.connect(this.ctx.destination);
+
+        oscA.start(now);
+        oscB.start(now);
+        oscA.stop(now + 0.44);
+        oscB.stop(now + 0.44);
+      }
+
+      playYieldChime() {
+        if (this.muted || !this.ctx) return;
+        const now = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(587.33, now);
+        osc.frequency.exponentialRampToValueAtTime(880, now + 0.14);
+        gain.gain.setValueAtTime(0.14, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.3);
+      }
+
+      playCrash() {
+        if (this.muted || !this.ctx) return;
+        const now = this.ctx.currentTime;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(110, now);
+        osc.frequency.exponentialRampToValueAtTime(28, now + 0.32);
+        gain.gain.setValueAtTime(0.32, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.36);
+      }
+    }
+
+    // =========================================================================
+    // 4. MAIN GAME INITIALIZATION & 3D WORLD
+    // =========================================================================
+    function initGame() {
+      const container = document.getElementById('game-container');
+      const sound = new SoundEngine();
+
+      // Constants
+      const LANE_WIDTH = 3.6;
+      const LANE_CENTERS = [-5.4, -1.8, 1.8, 5.4];
+      const SHOULDER_LEFT = -9.2;
+      const SHOULDER_RIGHT = 9.2;
+      const ROAD_TOTAL_WIDTH = 22.8;
+      const ROAD_LENGTH = 260;
+
+      // Camera Definitions
+      const CAMERAS = [
+        { id: 'chase', name: 'Chase', icon: '🎥' },
+        { id: 'undercar', name: 'Under Car', icon: '🔩' },
+        { id: 'cockpit', name: 'Cockpit', icon: '🛞' },
+        { id: 'hood', name: 'Hood', icon: '🚗' },
+        { id: 'bumper', name: 'Front Bumper', icon: '⚡' },
+        { id: 'side', name: 'Side Profile', icon: '🎬' },
+        { id: 'topdown', name: 'Top-Down', icon: '🛰️' },
+        { id: 'orbit', name: 'Free Orbit 360°', icon: '🌐' }
+      ];
+
+      // Game State
+      let state = 'MENU'; // MENU | PLAYING | PAUSED | GAMEOVER
+      let currentCamIndex = 0;
+      let playerColor = '#ef4444';
+      let playerX = 1.8;
+      let playerSpeed = 28; // units/sec
+      let maxSpeed = 72;
+      let steerInput = 0;
+      let gasPressed = false;
+      let brakePressed = false;
+      let nitroPressed = false;
+      let nitro = 100;
+      let score = 0;
+      let distance = 0;
+      let yieldedCount = 0;
+      let bestScore = parseInt(localStorage.getItem('nitro_horn_best') || '0', 10);
+      let shields = 3;
+      let invulnTimer = 0;
+      let hornCooldown = 0;
+      let shakeTimer = 0;
+      let spawnTimer = 0.8;
+      let orbitYaw = 0.6;
+      let orbitPitch = 0.25;
+      let isDraggingOrbit = false;
+      let lastDragX = 0, lastDragY = 0;
+
+      // Input state
+      const keys = {};
+
+      // Scene & Renderer
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color('#0c1729');
+      scene.fog = new THREE.FogExp2('#0f1d33', 0.0082);
+
+      const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.08, 400);
+      const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      container.appendChild(renderer.domElement);
+
+      // Lighting
+      const hemiLight = new THREE.HemisphereLight('#a5d8ff', '#1e293b', 0.85);
+      scene.add(hemiLight);
+
+      const sunLight = new THREE.DirectionalLight('#fff4d6', 1.15);
+      sunLight.position.set(25, 45, 30);
+      sunLight.castShadow = true;
+      sunLight.shadow.mapSize.width = 1024;
+      sunLight.shadow.mapSize.height = 1024;
+      sunLight.shadow.camera.near = 5;
+      sunLight.shadow.camera.far = 140;
+      const d = 28;
+      sunLight.shadow.camera.left = -d;
+      sunLight.shadow.camera.right = d;
+      sunLight.shadow.camera.top = d;
+      sunLight.shadow.camera.bottom = -d;
+      scene.add(sunLight);
+
+      // Procedural Road Texture
+      function createRoadTexture() {
+        const c = document.createElement('canvas');
+        c.width = 512;
+        c.height = 512;
+        const ctx = c.getContext('2d');
+
+        // Base asphalt
+        ctx.fillStyle = '#1f242e';
+        ctx.fillRect(0, 0, 512, 512);
+
+        // Emergency shoulders slightly darker
+        ctx.fillStyle = '#181c24';
+        ctx.fillRect(0, 0, 82, 512);
+        ctx.fillRect(430, 0, 82, 512);
+
+        // Grain noise
+        for (let i = 0; i < 6000; i++) {
+          const x = Math.random() * 512;
+          const y = Math.random() * 512;
+          const v = 25 + Math.floor(Math.random() * 32);
+          ctx.fillStyle = `rgb(${v},${v + 2},${v + 6})`;
+          ctx.fillRect(x, y, 2, 2);
+        }
+
+        // Rumble strips on outer shoulder edges
+        for (let y = 0; y < 512; y += 32) {
+          ctx.fillStyle = (y / 32) % 2 === 0 ? '#ef4444' : '#f8fafc';
+          ctx.fillRect(0, y, 14, 32);
+          ctx.fillRect(498, y, 14, 32);
+        }
+
+        // Solid shoulder boundary lines
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(82, 0, 6, 512);
+        ctx.fillRect(424, 0, 6, 512);
+
+        // Center double yellow dashed/solid
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(252, 0, 3, 512);
+        ctx.fillRect(257, 0, 3, 512);
+
+        // Inner lane dashes
+        ctx.fillStyle = '#e2e8f0';
+        for (let y = 0; y < 512; y += 64) {
+          ctx.fillRect(167, y, 5, 34);
+          ctx.fillRect(340, y, 5, 34);
+        }
+
+        const tex = new THREE.CanvasTexture(c);
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(1, 14);
+        tex.anisotropy = 8;
+        return tex;
+      }
+
+      const roadTex = createRoadTexture();
+      const roadGeo = new THREE.PlaneGeometry(ROAD_TOTAL_WIDTH, ROAD_LENGTH);
+      const roadMat = new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.88, metalness: 0.08 });
+      const roadMesh = new THREE.Mesh(roadGeo, roadMat);
+      roadMesh.rotation.x = -Math.PI / 2;
+      roadMesh.position.set(0, 0, -ROAD_LENGTH / 2 + 40);
+      roadMesh.receiveShadow = true;
+      scene.add(roadMesh);
+
+      // Ground beyond guardrails
+      const groundMat = new THREE.MeshStandardMaterial({ color: '#14261c', roughness: 1 });
+      const groundLeft = new THREE.Mesh(new THREE.PlaneGeometry(180, ROAD_LENGTH), groundMat);
+      groundLeft.rotation.x = -Math.PI / 2;
+      groundLeft.position.set(-101.4, -0.04, -ROAD_LENGTH / 2 + 40);
+      scene.add(groundLeft);
+
+      const groundRight = new THREE.Mesh(new THREE.PlaneGeometry(180, ROAD_LENGTH), groundMat);
+      groundRight.rotation.x = -Math.PI / 2;
+      groundRight.position.set(101.4, -0.04, -ROAD_LENGTH / 2 + 40);
+      scene.add(groundRight);
+
+      // Guardrails
+      const railMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', metalness: 0.65, roughness: 0.35 });
+      [-11.55, 11.55].forEach(rx => {
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.7, ROAD_LENGTH), railMat);
+        rail.position.set(rx, 0.7, -ROAD_LENGTH / 2 + 40);
+        scene.add(rail);
+      });
+
+      // Roadside Props (Trees, Streetlights, Buildings, Gantries)
+      const props = [];
+      const poleMat = new THREE.MeshStandardMaterial({ color: '#64748b', metalness: 0.7 });
+      const bulbMat = new THREE.MeshBasicMaterial({ color: '#fef08a' });
+      const trunkMat = new THREE.MeshStandardMaterial({ color: '#5c4033' });
+      const leafMat = new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.9 });
+
+      function createStreetlight(side) {
+        const g = new THREE.Group();
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 6.2, 6), poleMat);
+        pole.position.y = 3.1;
+        g.add(pole);
+        const arm = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.1, 0.1), poleMat);
+        arm.position.set(-side * 0.9, 6.1, 0);
+        g.add(arm);
+        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.12, 0.3), bulbMat);
+        lamp.position.set(-side * 1.7, 6.0, 0);
+        g.add(lamp);
+        return g;
+      }
+
+      function createTree() {
+        const g = new THREE.Group();
+        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.3, 2.1, 6), trunkMat);
+        trunk.position.y = 1.05;
+        g.add(trunk);
+        const crown = new THREE.Mesh(new THREE.ConeGeometry(1.45, 4.2, 7), leafMat);
+        crown.position.y = 3.8;
+        g.add(crown);
+        return g;
+      }
+
+      function createBuilding() {
+        const h = 10 + Math.random() * 20;
+        const w = 6 + Math.random() * 6;
+        const d = 6 + Math.random() * 6;
+        const hue = 210 + Math.floor(Math.random() * 40);
+        const mat = new THREE.MeshStandardMaterial({ color: `hsl(${hue}, 22%, ${18 + Math.floor(Math.random() * 14)}%)`, roughness: 0.7 });
+        const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+        b.position.y = h / 2;
+        return b;
+      }
+
+      function createGantry() {
+        const g = new THREE.Group();
+        const postGeo = new THREE.BoxGeometry(0.45, 7.6, 0.45);
+        const pL = new THREE.Mesh(postGeo, poleMat); pL.position.set(-12.2, 3.8, 0);
+        const pR = new THREE.Mesh(postGeo, poleMat); pR.position.set(12.2, 3.8, 0);
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(25, 0.5, 0.5), poleMat); beam.position.set(0, 7.4, 0);
+        const sign = new THREE.Mesh(new THREE.BoxGeometry(10.5, 1.8, 0.15), new THREE.MeshStandardMaterial({ color: '#0369a1', roughness: 0.4 }));
+        sign.position.set(0, 7.4, 0.3);
+        g.add(pL, pR, beam, sign);
+        return g;
+      }
+
+      for (let z = 25; z > -220; z -= 22) {
+        [-1, 1].forEach(side => {
+          const light = createStreetlight(side);
+          light.position.set(side * 12.1, 0, z);
+          scene.add(light);
+          props.push({ mesh: light, speed: 1 });
+
+          const tree = createTree();
+          tree.position.set(side * (15 + Math.random() * 6), 0, z - 8);
+          scene.add(tree);
+          props.push({ mesh: tree, speed: 1 });
+
+          if (Math.random() < 0.6) {
+            const bld = createBuilding();
+            bld.position.x = side * (28 + Math.random() * 14);
+            bld.position.z = z - 4;
+            scene.add(bld);
+            props.push({ mesh: bld, speed: 1 });
+          }
+        });
+        if (Math.abs(z) % 88 === 0) {
+          const gantry = createGantry();
+          gantry.position.set(0, 0, z);
+          scene.add(gantry);
+          props.push({ mesh: gantry, speed: 1 });
+        }
+      }
+
+      // =========================================================================
+      // 5. DETAILED PLAYER CAR (INCLUDING UNDERSIDE FOR UNDER-CAR CAMERA!)
+      // =========================================================================
+      const playerGroup = new THREE.Group();
+      const playerPaintMat = new THREE.MeshStandardMaterial({ color: playerColor, metalness: 0.68, roughness: 0.24 });
+      const darkTrimMat = new THREE.MeshStandardMaterial({ color: '#111827', roughness: 0.6, metalness: 0.3 });
+      const chromeMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', metalness: 0.9, roughness: 0.2 });
+      const glassMat = new THREE.MeshStandardMaterial({ color: '#0f172a', metalness: 0.9, roughness: 0.1, transparent: true, opacity: 0.72 });
+      const tireMat = new THREE.MeshStandardMaterial({ color: '#0b0e14', roughness: 0.95 });
+      const caliperMat = new THREE.MeshStandardMaterial({ color: '#f59e0b', metalness: 0.6, roughness: 0.3 });
+      const brakeLightMat = new THREE.MeshBasicMaterial({ color: '#ff2222' });
+      const headLightMat = new THREE.MeshBasicMaterial({ color: '#fef9c3' });
+      const exhaustFlameMat = new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0 });
+
+      // Main sculpted body (raised slightly to reveal detailed underbody!)
+      const chassisMesh = new THREE.Mesh(new THREE.BoxGeometry(2.05, 0.56, 4.45), playerPaintMat);
+      chassisMesh.position.set(0, 0.68, 0);
+      chassisMesh.castShadow = true;
+      playerGroup.add(chassisMesh);
+
+      // Hood slope
+      const hood = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.18, 1.55), playerPaintMat);
+      hood.position.set(0, 0.98, -1.25);
+      hood.rotation.x = 0.08;
+      playerGroup.add(hood);
+
+      // Cabin & tinted windshield
+      const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.66, 0.54, 1.95), glassMat);
+      cabin.position.set(0, 1.22, 0.18);
+      playerGroup.add(cabin);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.09, 1.45), playerPaintMat);
+      roof.position.set(0, 1.51, 0.22);
+      playerGroup.add(roof);
+
+      // Rear spoiler
+      const wing = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.08, 0.42), playerPaintMat);
+      wing.position.set(0, 1.22, 2.02);
+      playerGroup.add(wing);
+      [-0.72, 0.72].forEach(sx => {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.28, 0.18), darkTrimMat);
+        strut.position.set(sx, 1.07, 1.98);
+        playerGroup.add(strut);
+      });
+
+      // Side Mirrors
+      [-1.08, 1.08].forEach(mx => {
+        const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.13, 0.16), playerPaintMat);
+        mirror.position.set(mx, 1.06, -0.58);
+        playerGroup.add(mirror);
+      });
+
+      // Headlights & Taillights
+      [-0.72, 0.72].forEach(lx => {
+        const hl = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.14, 0.08), headLightMat);
+        hl.position.set(lx, 0.74, -2.23);
+        playerGroup.add(hl);
+        const tl = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.14, 0.08), brakeLightMat);
+        tl.position.set(lx, 0.76, 2.23);
+        playerGroup.add(tl);
+      });
+
+      // Interior Dashboard & Animated Steering Wheel (visible in Cockpit cam!)
+      const dash = new THREE.Mesh(new THREE.BoxGeometry(1.52, 0.26, 0.42), darkTrimMat);
+      dash.position.set(0, 1.04, -0.52);
+      playerGroup.add(dash);
+
+      const steeringWheelGroup = new THREE.Group();
+      steeringWheelGroup.position.set(-0.34, 1.09, -0.26);
+      const swRim = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.024, 8, 20), darkTrimMat);
+      const swHub = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.04, 0.03), chromeMat);
+      steeringWheelGroup.add(swRim, swHub);
+      playerGroup.add(steeringWheelGroup);
+
+      // Detailed Underside Chassis (Specially Crafted for Under-Car Camera!)
+      const floorPan = new THREE.Mesh(new THREE.BoxGeometry(1.72, 0.06, 3.8), chromeMat);
+      floorPan.position.set(0, 0.37, 0);
+      playerGroup.add(floorPan);
+
+      // Front & Rear Axles
+      [-1.38, 1.38].forEach(az => {
+        const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.98, 10), darkTrimMat);
+        axle.rotation.z = Math.PI / 2;
+        axle.position.set(0, 0.36, az);
+        playerGroup.add(axle);
+
+        // Suspension wishbones
+        [-0.65, 0.65].forEach(wx => {
+          const arm = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.05, 0.14), caliperMat);
+          arm.position.set(wx, 0.39, az);
+          playerGroup.add(arm);
+        });
+      });
+
+      // Twin Exhaust Pipes running under chassis + Nitro flame cones
+      const flameCones = [];
+      [-0.42, 0.42].forEach(ex => {
+        const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.065, 3.55, 10), chromeMat);
+        pipe.rotation.x = Math.PI / 2;
+        pipe.position.set(ex, 0.31, 0.45);
+        playerGroup.add(pipe);
+
+        const flame = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.9, 8), exhaustFlameMat);
+        flame.rotation.x = Math.PI / 2;
+        flame.position.set(ex, 0.31, 2.68);
+        playerGroup.add(flame);
+        flameCones.push(flame);
+      });
+
+      // 4 Spoked Wheels with Front Steering Pivots
+      const wheels = [];
+      const frontWheelPivots = [];
+      function createWheel() {
+        const g = new THREE.Group();
+        const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.3, 18), tireMat);
+        tire.rotation.z = Math.PI / 2;
+        g.add(tire);
+        const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.32, 12), chromeMat);
+        rim.rotation.z = Math.PI / 2;
+        g.add(rim);
+        const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.42, 0.06), caliperMat);
+        g.add(spoke);
+        return g;
+      }
+
+      const wheelCoords = [
+        { x: -1.04, z: -1.38, front: true },
+        { x: 1.04, z: -1.38, front: true },
+        { x: -1.04, z: 1.38, front: false },
+        { x: 1.04, z: 1.38, front: false }
+      ];
+      wheelCoords.forEach(wc => {
+        const pivot = new THREE.Group();
+        pivot.position.set(wc.x, 0.38, wc.z);
+        const w = createWheel();
+        pivot.add(w);
+        playerGroup.add(pivot);
+        wheels.push(w);
+        if (wc.front) frontWheelPivots.push(pivot);
+      });
+
+      playerGroup.position.set(playerX, 0, 0);
+      scene.add(playerGroup);
+
+      // =========================================================================
+      // 6. ACOUSTIC HORN WAVE RINGS
+      // =========================================================================
+      const hornWaves = [];
+      function spawnHornWave() {
+        const geo = new THREE.RingGeometry(0.9, 1.35, 32);
+        const mat = new THREE.MeshBasicMaterial({
+          color: '#fbbf24', side: THREE.DoubleSide, transparent: true, opacity: 0.9
+        });
+        const ring = new THREE.Mesh(geo, mat);
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(playerX, 0.55, -2.5);
+        scene.add(ring);
+        hornWaves.push({ mesh: ring, age: 0, maxAge: 0.75 });
+      }
+
+      // =========================================================================
+      // 7. TRAFFIC SYSTEM & HORN YIELDING AI
+      // =========================================================================
+      const trafficCars = [];
+      const trafficColors = ['#3b82f6', '#10b981', '#8b5cf6', '#f97316', '#ec4899', '#e2e8f0', '#64748b'];
+
+      function createArrowSprite(text, color) {
+        const c = document.createElement('canvas');
+        c.width = 128; c.height = 64;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.fillRect(8, 8, 112, 48);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 4;
+        ctx.strokeRect(8, 8, 112, 48);
+        ctx.fillStyle = color;
+        ctx.font = 'bold 34px Inter, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, 64, 34);
+        const tex = new THREE.CanvasTexture(c);
+        const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+        const sp = new THREE.Sprite(mat);
+        sp.scale.set(2.2, 1.1, 1);
+        return sp;
+      }
+
+      function spawnTrafficCar() {
+        const laneIdx = Math.floor(Math.random() * LANE_CENTERS.length);
+        const x = LANE_CENTERS[laneIdx];
+        const z = -155 - Math.random() * 45;
+
+        // Avoid spawning on top of another car
+        for (const c of trafficCars) {
+          if (Math.abs(c.mesh.position.x - x) < 2.6 && Math.abs(c.mesh.position.z - z) < 16) return;
+        }
+
+        const type = Math.random(); // sedan, suv, van
+        const w = type > 0.72 ? 2.2 : 1.95;
+        const h = type > 0.72 ? 1.85 : (type > 0.4 ? 1.35 : 0.95);
+        const l = type > 0.72 ? 5.2 : 4.2;
+
+        const g = new THREE.Group();
+        const col = trafficColors[Math.floor(Math.random() * trafficColors.length)];
+        const mat = new THREE.MeshStandardMaterial({ color: col, metalness: 0.45, roughness: 0.35 });
+        const body = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), mat);
+        body.position.y = h / 2 + 0.36;
+        body.castShadow = true;
+        g.add(body);
+
+        // Taillights
+        const tlMat = new THREE.MeshBasicMaterial({ color: '#ef4444' });
+        [-w * 0.34, w * 0.34].forEach(tx => {
+          const tl = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.16, 0.08), tlMat);
+          tl.position.set(tx, 0.78, l / 2 + 0.02);
+          g.add(tl);
+        });
+
+        // Amber Turn Signal Blinkers (Left & Right)
+        const blinkerL = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.2, 0.14), new THREE.MeshBasicMaterial({ color: '#fbbf24' }));
+        blinkerL.position.set(-w * 0.44, 0.85, l / 2 + 0.04);
+        blinkerL.visible = false;
+        g.add(blinkerL);
+
+        const blinkerR = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.2, 0.14), new THREE.MeshBasicMaterial({ color: '#fbbf24' }));
+        blinkerR.position.set(w * 0.44, 0.85, l / 2 + 0.04);
+        blinkerR.visible = false;
+        g.add(blinkerR);
+
+        g.position.set(x, 0, z);
+        scene.add(g);
+
+        trafficCars.push({
+          mesh: g,
+          targetX: x,
+          speed: 14 + Math.random() * 14,
+          w, l,
+          yieldDir: 0, // -1 left, +1 right
+          honked: false,
+          scoredYield: false,
+          blinkerL, blinkerR,
+          arrowSprite: null
+        });
+      }
+
+      function triggerHorn() {
+        if (state !== 'PLAYING' || hornCooldown > 0) return;
+        hornCooldown = 0.45;
+        sound.playHorn();
+        spawnHornWave();
+
+        const btnHorn = document.getElementById('btn-horn');
+        btnHorn.classList.add('horn-btn-active');
+        setTimeout(() => btnHorn.classList.remove('horn-btn-active'), 220);
+
+        // Alert traffic ahead within ~65 units
+        for (const car of trafficCars) {
+          const dz = car.mesh.position.z - playerGroup.position.z;
+          const dx = Math.abs(car.mesh.position.x - playerX);
+          if (dz < -2 && dz > -68 && dx < 3.4 && car.yieldDir === 0) {
+            // Decide best direction (away from player or toward nearest clear lane/shoulder)
+            let dir = car.mesh.position.x >= playerX ? 1 : -1;
+            let proposedX = car.mesh.position.x + dir * LANE_WIDTH;
+            if (proposedX > SHOULDER_RIGHT) { dir = -1; proposedX = Math.max(SHOULDER_LEFT, car.mesh.position.x - LANE_WIDTH); }
+            if (proposedX < SHOULDER_LEFT) { dir = 1; proposedX = Math.min(SHOULDER_RIGHT, car.mesh.position.x + LANE_WIDTH); }
+
+            car.yieldDir = dir;
+            car.targetX = proposedX;
+            car.honked = true;
+            const sprite = createArrowSprite(dir > 0 ? '>>' : '<<', '#fbbf24');
+            sprite.position.set(0, 2.85, 0);
+            car.mesh.add(sprite);
+            car.arrowSprite = sprite;
+          }
+        }
+      }
+
+      // =========================================================================
+      // 8. CAMERA SWITCHER & POSITIONING (8 ANGLES INCLUDING UNDER-CAR)
+      // =========================================================================
+      function buildCamPopover() {
+        const list = document.getElementById('cam-popover-list');
+        list.innerHTML = '';
+        CAMERAS.forEach((cam, idx) => {
+          const btn = document.createElement('button');
+          btn.className = `w-full text-left px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-2 transition ${idx === currentCamIndex ? 'bg-cyan-500/30 text-cyan-200' : 'hover:bg-white/10 text-slate-200'}`;
+          btn.innerHTML = `<span>${cam.icon}</span><span>${cam.name}</span>`;
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            setCamera(idx);
+            document.getElementById('cam-popover').classList.add('hidden');
+          });
+          list.appendChild(btn);
+        });
+      }
+
+      function setCamera(idx) {
+        currentCamIndex = (idx + CAMERAS.length) % CAMERAS.length;
+        const cam = CAMERAS[currentCamIndex];
+        document.getElementById('hud-cam-name').textContent = cam.name;
+        document.getElementById('orbit-hint').classList.toggle('hidden', cam.id !== 'orbit' || state !== 'PLAYING');
+        buildCamPopover();
+      }
+
+      function updateCamera(dt, nowSec) {
+        if (state === 'MENU') {
+          const angle = nowSec * 0.38;
+          camera.position.set(playerX + Math.sin(angle) * 7.8, 3.0 + Math.sin(nowSec * 0.7) * 0.4, Math.cos(angle) * 7.8);
+          camera.lookAt(playerX, 0.9, 0);
+          return;
+        }
+
+        const camId = CAMERAS[currentCamIndex].id;
+        const px = playerGroup.position.x;
+        const speedRatio = Math.min(1, playerSpeed / maxSpeed);
+        const shakeX = shakeTimer > 0 ? (Math.random() - 0.5) * 0.35 : 0;
+        const shakeY = shakeTimer > 0 ? (Math.random() - 0.5) * 0.25 : 0;
+
+        if (camId === 'chase') {
+          camera.fov += ((62 + speedRatio * 18) - camera.fov) * 6 * dt;
+          camera.updateProjectionMatrix();
+          camera.position.x += (px * 0.92 + shakeX - camera.position.x) * 8 * dt;
+          camera.position.y += (3.6 + shakeY - camera.position.y) * 8 * dt;
+          camera.position.z += (8.6 - camera.position.z) * 8 * dt;
+          camera.lookAt(px * 0.85, 1.15, -14);
+        } else if (camId === 'undercar') {
+          // Low camera right beneath chassis looking forward along rushing asphalt, zero clipping!
+          camera.fov = 74;
+          camera.updateProjectionMatrix();
+          camera.position.set(px + shakeX * 0.3, 0.26, 2.95);
+          camera.lookAt(px, 0.38, -22);
+        } else if (camId === 'cockpit') {
+          camera.fov = 68;
+          camera.updateProjectionMatrix();
+          camera.position.set(px - 0.34 + shakeX * 0.2, 1.28 + shakeY * 0.15, -0.05);
+          camera.lookAt(px - 0.25, 1.12, -25);
+        } else if (camId === 'hood') {
+          camera.fov = 72;
+          camera.updateProjectionMatrix();
+          camera.position.set(px + shakeX * 0.2, 1.14, -1.35);
+          camera.lookAt(px, 0.9, -28);
+        } else if (camId === 'bumper') {
+          camera.fov = 80;
+          camera.updateProjectionMatrix();
+          camera.position.set(px + shakeX * 0.2, 0.42, -2.35);
+          camera.lookAt(px, 0.42, -30);
+        } else if (camId === 'side') {
+          camera.fov = 60;
+          camera.updateProjectionMatrix();
+          camera.position.set(px + 6.4, 1.35, 0.5);
+          camera.lookAt(px, 0.72, -1.5);
+        } else if (camId === 'topdown') {
+          camera.fov = 58;
+          camera.updateProjectionMatrix();
+          camera.position.set(px * 0.4, 28, 7.5);
+          camera.lookAt(px * 0.4, 0, -10);
+        } else if (camId === 'orbit') {
+          camera.fov = 64;
+          camera.updateProjectionMatrix();
+          const dist = 6.8;
+          const cy = Math.max(0.28, 1.1 + Math.sin(orbitPitch) * dist);
+          const cx = px + Math.sin(orbitYaw) * Math.cos(orbitPitch) * dist;
+          const cz = Math.cos(orbitYaw) * Math.cos(orbitPitch) * dist;
+          camera.position.set(cx, cy, cz);
+          camera.lookAt(px, 0.75, 0);
+        }
+      }
+
+      // =========================================================================
+      // 9. UI BINDINGS & GAME LIFECYCLE
+      // =========================================================================
+      function resetRun() {
+        playerX = 1.8;
+        playerGroup.position.set(playerX, 0, 0);
+        playerSpeed = 28;
+        nitro = 100;
+        score = 0;
+        distance = 0;
+        yieldedCount = 0;
+        shields = 3;
+        invulnTimer = 0;
+        hornCooldown = 0;
+        shakeTimer = 0;
+        for (const c of trafficCars) scene.remove(c.mesh);
+        trafficCars.length = 0;
+        updateShieldIcons();
+        updateHUD();
+      }
+
+      function startGame() {
+        sound.init();
+        resetRun();
+        state = 'PLAYING';
+        document.getElementById('start-screen').classList.add('hidden');
+        document.getElementById('gameover-screen').classList.add('hidden');
+        document.getElementById('pause-screen').classList.add('hidden');
+        document.getElementById('hud-top').classList.remove('hidden');
+        document.getElementById('hud-bottom').classList.remove('hidden');
+        setCamera(currentCamIndex);
+      }
+
+      function togglePause() {
+        if (state === 'PLAYING') {
+          state = 'PAUSED';
+          document.getElementById('pause-screen').classList.remove('hidden');
+        } else if (state === 'PAUSED') {
+          state = 'PLAYING';
+          document.getElementById('pause-screen').classList.add('hidden');
+        }
+      }
+
+      function gameOver() {
+        state = 'GAMEOVER';
+        if (score > bestScore) {
+          bestScore = Math.floor(score);
+          localStorage.setItem('nitro_horn_best', String(bestScore));
+        }
+        document.getElementById('go-score').textContent = Math.floor(score);
+        document.getElementById('go-best').textContent = bestScore;
+        document.getElementById('go-distance').textContent = Math.floor(distance) + 'm';
+        document.getElementById('go-yielded').textContent = yieldedCount;
+        document.getElementById('hud-top').classList.add('hidden');
+        document.getElementById('hud-bottom').classList.add('hidden');
+        document.getElementById('orbit-hint').classList.add('hidden');
+        document.getElementById('gameover-screen').classList.remove('hidden');
+      }
+
+      function updateShieldIcons() {
+        const icons = document.querySelectorAll('.shield-icon');
+        icons.forEach((el, i) => {
+          el.style.opacity = i < shields ? '1' : '0.22';
+        });
+      }
+
+      function updateHUD() {
+        document.getElementById('hud-score').textContent = Math.floor(score);
+        document.getElementById('hud-yielded').textContent = yieldedCount;
+        document.getElementById('hud-distance').textContent = Math.floor(distance) + 'm';
+        document.getElementById('hud-speed').textContent = Math.floor(playerSpeed * 3.1);
+        document.getElementById('hud-nitro-bar').style.width = `${Math.max(0, Math.min(100, nitro))}%`;
+        document.getElementById('hud-best').textContent = `Best: ${bestScore}`;
+      }
+
+      // Color swatches
+      document.querySelectorAll('.color-swatch').forEach(btn => {
+        btn.addEventListener('click', () => {
+          playerColor = btn.dataset.color;
+          playerPaintMat.color.set(playerColor);
+          document.querySelectorAll('.color-swatch').forEach(b => b.classList.remove('ring-2'));
+          btn.classList.add('ring-2');
+        });
+      });
+
+      // Buttons
+      document.getElementById('btn-play').addEventListener('click', startGame);
+      document.getElementById('btn-play-again').addEventListener('click', startGame);
+      document.getElementById('btn-resume').addEventListener('click', togglePause);
+      document.getElementById('btn-restart-pause').addEventListener('click', startGame);
+      document.getElementById('btn-pause').addEventListener('click', togglePause);
+      document.getElementById('btn-horn').addEventListener('click', triggerHorn);
+      document.getElementById('btn-cam-cycle').addEventListener('click', () => setCamera(currentCamIndex + 1));
+      document.getElementById('btn-cam-menu').addEventListener('click', (e) => {
+        e.stopPropagation();
+        document.getElementById('cam-popover').classList.toggle('hidden');
+      });
+      document.addEventListener('click', () => document.getElementById('cam-popover').classList.add('hidden'));
+
+      document.getElementById('btn-mute').addEventListener('click', () => {
+        sound.init();
+        sound.setMuted(!sound.muted);
+        document.getElementById('btn-mute').textContent = sound.muted ? '🔇' : '🔊';
+      });
+
+      // Download buttons
+      ['btn-download-start', 'btn-download-hud', 'btn-download-pause', 'btn-download-go'].forEach(id => {
+        document.getElementById(id).addEventListener('click', triggerDownload);
+      });
+      document.getElementById('btn-copy-html').addEventListener('click', copyPristineHTML);
+      document.getElementById('btn-close-dl-modal').addEventListener('click', () => {
+        document.getElementById('download-modal').classList.add('hidden');
+      });
+
+      // Touch Controls Helper
+      function bindHold(id, onStart, onEnd) {
+        const el = document.getElementById(id);
+        el.addEventListener('pointerdown', (e) => { e.preventDefault(); onStart(); });
+        el.addEventListener('pointerup', (e) => { e.preventDefault(); onEnd(); });
+        el.addEventListener('pointerleave', () => onEnd());
+      }
+      bindHold('btn-left', () => steerInput = -1, () => { if (steerInput === -1) steerInput = 0; });
+      bindHold('btn-right', () => steerInput = 1, () => { if (steerInput === 1) steerInput = 0; });
+      bindHold('btn-gas', () => gasPressed = true, () => gasPressed = false);
+      bindHold('btn-brake', () => brakePressed = true, () => brakePressed = false);
+      bindHold('btn-nitro', () => nitroPressed = true, () => nitroPressed = false);
+
+      // Keyboard Events
+      window.addEventListener('keydown', (e) => {
+        keys[e.code] = true;
+        if (e.code === 'KeyH' || e.code === 'Space') {
+          if (state === 'PLAYING') { e.preventDefault(); triggerHorn(); }
+        } else if (e.code === 'KeyC') {
+          setCamera(currentCamIndex + 1);
+        } else if (e.code === 'KeyU') {
+          setCamera(1); // Jump straight to Under-Car camera!
+        } else if (e.code === 'KeyP') {
+          togglePause();
+        }
+      });
+      window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+      // Orbit Dragging
+      renderer.domElement.addEventListener('pointerdown', (e) => {
+        if (CAMERAS[currentCamIndex].id === 'orbit') {
+          isDraggingOrbit = true;
+          lastDragX = e.clientX;
+          lastDragY = e.clientY;
+        }
+      });
+      window.addEventListener('pointermove', (e) => {
+        if (!isDraggingOrbit) return;
+        orbitYaw -= (e.clientX - lastDragX) * 0.008;
+        orbitPitch = Math.max(-0.2, Math.min(1.2, orbitPitch + (e.clientY - lastDragY) * 0.008));
+        lastDragX = e.clientX;
+        lastDragY = e.clientY;
+      });
+      window.addEventListener('pointerup', () => { isDraggingOrbit = false; });
+
+      // Resize Handling
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+
+      buildCamPopover();
+      updateHUD();
+
+      // =========================================================================
+      // 10. MAIN ANIMATION LOOP
+      // =========================================================================
+      let lastTime = performance.now();
+      function animate(now) {
+        requestAnimationFrame(animate);
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        const nowSec = now / 1000;
+
+        if (state === 'PLAYING') {
+          // Steering & Acceleration
+          let steer = steerInput;
+          if (keys['ArrowLeft'] || keys['KeyA']) steer = -1;
+          if (keys['ArrowRight'] || keys['KeyD']) steer = 1;
+
+          const isGas = gasPressed || keys['ArrowUp'] || keys['KeyW'];
+          const isBrake = brakePressed || keys['ArrowDown'] || keys['KeyS'];
+          const isNitro = (nitroPressed || keys['ShiftLeft'] || keys['ShiftRight']) && nitro > 2;
+
+          if (isNitro) {
+            playerSpeed = Math.min(maxSpeed + 22, playerSpeed + 36 * dt);
+            nitro = Math.max(0, nitro - 34 * dt);
+            exhaustFlameMat.opacity = 0.85;
+            flameCones.forEach(f => f.scale.set(1, 0.9 + Math.random() * 0.5, 1));
+          } else {
+            exhaustFlameMat.opacity = 0;
+            nitro = Math.min(100, nitro + 9 * dt);
+            if (isGas) playerSpeed = Math.min(maxSpeed, playerSpeed + 22 * dt);
+            else if (isBrake) playerSpeed = Math.max(12, playerSpeed - 38 * dt);
+            else playerSpeed = Math.max(26, playerSpeed - 7 * dt);
+          }
+
+          playerX += steer * (10.5 + playerSpeed * 0.08) * dt;
+          playerX = Math.max(-10.1, Math.min(10.1, playerX));
+          playerGroup.position.x = playerX;
+          playerGroup.rotation.z += (-steer * 0.055 - playerGroup.rotation.z) * 10 * dt;
+
+          // Animate Steering Wheel & Front Wheels
+          steeringWheelGroup.rotation.z += (-steer * 0.65 - steeringWheelGroup.rotation.z) * 10 * dt;
+          frontWheelPivots.forEach(p => { p.rotation.y += (-steer * 0.28 - p.rotation.y) * 10 * dt; });
+          wheels.forEach(w => { w.rotation.x -= playerSpeed * dt * 1.65; });
+
+          // Scroll road texture & roadside props
+          roadTex.offset.y += (playerSpeed * dt) / 18;
+          props.forEach(p => {
+            p.mesh.position.z += playerSpeed * dt * p.speed;
+            if (p.mesh.position.z > 40) p.mesh.position.z -= 240;
+          });
+
+          // Horn cooldown & acoustic waves
+          if (hornCooldown > 0) hornCooldown -= dt;
+          for (let i = hornWaves.length - 1; i >= 0; i--) {
+            const hw = hornWaves[i];
+            hw.age += dt;
+            const t = hw.age / hw.maxAge;
+            hw.mesh.scale.setScalar(1 + t * 5.2);
+            hw.mesh.position.z -= (playerSpeed + 22) * dt;
+            hw.mesh.material.opacity = Math.max(0, (1 - t) * 0.85);
+            if (hw.age >= hw.maxAge) {
+              scene.remove(hw.mesh);
+              hornWaves.splice(i, 1);
+            }
+          }
+
+          // Spawn & Update Traffic
+          spawnTimer -= dt;
+          if (spawnTimer <= 0) {
+            spawnTrafficCar();
+            spawnTimer = Math.max(0.55, 1.35 - distance * 0.00025);
+          }
+
+          for (let i = trafficCars.length - 1; i >= 0; i--) {
+            const car = trafficCars[i];
+            car.mesh.position.z += (playerSpeed - car.speed) * dt;
+
+            // Smooth sideways yield movement
+            if (car.yieldDir !== 0) {
+              car.mesh.position.x += (car.targetX - car.mesh.position.x) * 3.8 * dt;
+              const blink = Math.floor(nowSec * 10) % 2 === 0;
+              car.blinkerL.visible = car.yieldDir < 0 && blink;
+              car.blinkerR.visible = car.yieldDir > 0 && blink;
+            }
+
+            // Award Yield bonus when passing a honked car safely!
+            if (car.honked && !car.scoredYield && car.mesh.position.z > 2.2) {
+              car.scoredYield = true;
+              yieldedCount++;
+              score += 50;
+              sound.playYieldChime();
+              showPopup('+50 YIELD!', '#34d399');
+            }
+
+            // Collision check
+            if (invulnTimer <= 0) {
+              const dx = Math.abs(car.mesh.position.x - playerX);
+              const dz = Math.abs(car.mesh.position.z - 0);
+              if (dx < (car.w * 0.5 + 0.85) && dz < (car.l * 0.5 + 2.0)) {
+                sound.playCrash();
+                shields--;
+                invulnTimer = 1.6;
+                shakeTimer = 0.35;
+                playerSpeed = Math.max(16, playerSpeed * 0.55);
+                updateShieldIcons();
+                const dmg = document.getElementById('damage-overlay');
+                dmg.classList.remove('damage-flash');
+                void dmg.offsetWidth;
+                dmg.classList.add('damage-flash');
+                if (shields <= 0) gameOver();
+              }
+            }
+
+            if (car.mesh.position.z > 26) {
+              scene.remove(car.mesh);
+              trafficCars.splice(i, 1);
+            }
+          }
+
+          // Invulnerability flash
+          if (invulnTimer > 0) {
+            invulnTimer -= dt;
+            playerGroup.visible = Math.floor(nowSec * 16) % 2 === 0;
+          } else {
+            playerGroup.visible = true;
+          }
+          if (shakeTimer > 0) shakeTimer -= dt;
+
+          // Scoring & Distance
+          distance += playerSpeed * dt;
+          score += playerSpeed * dt * 0.6;
+          sound.updateEngine(playerSpeed / maxSpeed, isNitro, true);
+          updateHUD();
+        } else {
+          // Gentle showcase road scroll in menu
+          if (state === 'MENU') {
+            roadTex.offset.y += (18 * dt) / 18;
+            wheels.forEach(w => { w.rotation.x -= 18 * dt * 1.65; });
+          }
+          sound.updateEngine(0, false, false);
+        }
+
+        updateCamera(dt, nowSec);
+        renderer.render(scene, camera);
+      }
+
+      requestAnimationFrame(animate);
+    }
+  </script>
+
+</body></html>
